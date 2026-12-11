@@ -69,6 +69,9 @@ local CA so the browser/Outlook trusts `https://localhost:3000`.
    A failed copy leaves the remaining files intact. The add-in checks the draft
    against the full list of expected files and names unconfirmed attachments
    in a persistent warning. Cloud links are never downloaded.
+   On Outlook for Mac, replies with small attachments include the files in
+   the initial draft creation request so the first compose window can display
+   them. Larger replies use the upload path and allow time for local sync.
 4. Waits for the signature images and copied files to be visible on the draft.
 5. Uses Outlook's asynchronous open API where available and waits for its
    callback before completing the command. A definite open failure is retried

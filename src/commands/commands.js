@@ -306,6 +306,31 @@ async function originalFiles(token, restId, item, attachments, html) {
   return files;
 }
 
+function isMacOutlook() {
+  var diagnostics = Office.context.mailbox.diagnostics || {};
+  return Office.context.platform === "Mac" || diagnostics.hostName === "OutlookMac";
+}
+
+// Build the initial Graph message only when every file can travel in one
+// request. Bound Base64 plus a conservative UTF-8 allowance for JSON metadata
+// before serializing anything. Large files keep their upload-session path.
+function replyCreationBody(files) {
+  if (!files.length) { return null; }
+  var bytes = 64;
+  var attachments = [];
+  for (var i = 0; i < files.length; i++) {
+    var f = files[i];
+    if (!hasBytes(f)) { return null; }
+    var entry = { "@odata.type": "#microsoft.graph.fileAttachment", name: f.name,
+      contentType: f.contentType, isInline: false, contentBytes: "" };
+    bytes += 1 + 3 * JSON.stringify(entry).length + f.contentBytes.length;
+    if (bytes >= 4000000) { return null; }
+    entry.contentBytes = f.contentBytes;
+    attachments.push(entry);
+  }
+  return { message: { attachments: attachments } };
+}
+
 // A quoted inline copy is not a visible attachment. Check regular files
 // carried over by createReplyAll by content, including same-name PDFs that
 // arrive in a different order or have different Exchange storage sizes.
@@ -401,13 +426,46 @@ async function replyAllWithAttachments(event) {
     var originalsP = noAttachments ? Promise.resolve([]) : graphAll(token, "/me/messages/" + restId + "/attachments");
     originalsP.catch(function () {}); // awaited below; don't report it twice
 
-    // 1. Create the Reply All draft (Graph omits original attachments, like Outlook).
-    notify("info", "Creating your reply draft…");
+    // Mac can cache the first version of a new reply until its compose
+    // window is closed. Put ordinary files on that first version when possible.
+    var files;
+    var creationBody = null;
+    var mac = isMacOutlook();
+    if (mac && !noAttachments) {
+      notify("info", "Preparing the attachments for the new reply…");
+      var source = await originalsP;
+      var sourceHtml = "";
+      // To identify quoted logos with missing inline flags, use the original
+      // body before createReplyAll. PDFs remain visible even when CID-linked.
+      var needsBody = source.some(function (a) {
+        return a["@odata.type"] === "#microsoft.graph.fileAttachment" && a.contentId && !a.isInline && !isPdf(a);
+      });
+      if (needsBody) {
+        try { sourceHtml = (await graph(token, "GET", "/me/messages/" + restId + "?$select=body")).body.content; }
+        catch (readError) { sourceHtml = null; } // Use the existing quoted-body path below.
+      }
+      if (typeof sourceHtml === "string") {
+        files = await originalFiles(token, restId, item, source, sourceHtml);
+        creationBody = replyCreationBody(files);
+      }
+    }
+
+    // 1. Create one reply draft. A definite request rejection leaves no draft.
+    // Other creation failures can have committed already and must not be replayed.
+    notify("info", creationBody ? "Creating your reply with its files already attached…" : "Creating your reply draft…");
     creationStarted = true;
-    var draft = await graph(token, "POST", "/me/messages/" + restId + "/createReplyAll", {});
+    var createPath = "/me/messages/" + restId + "/createReplyAll";
+    var draft;
+    try { draft = await graph(token, "POST", createPath, creationBody || {}); }
+    catch (createError) {
+      if (!creationBody || (createError.status !== 400 && createError.status !== 413)) { throw createError; }
+      creationBody = null;
+      draft = await graph(token, "POST", createPath, {});
+    }
 
     if (!draft || !draft.id) { throw new Error("Microsoft did not return the draft ID."); }
     notify("info", "Reading the original attachments…");
+    var createdWithFiles = creationBody && draft.hasAttachments !== false;
 
     // Its body and the inline images createReplyAll already carried over.
     var reads = await Promise.all([
@@ -415,7 +473,7 @@ async function replyAllWithAttachments(event) {
       // client/service response omits it, preserving the compatibility path.
       draft.body && typeof draft.body.content === "string" ? Promise.resolve(draft) :
         readNewDraft(token, "/me/messages/" + draft.id + "?$select=body"),
-      noAttachments ? Promise.resolve([]) : graphAll(token, "/me/messages/" + draft.id + "/attachments?$select=id,name,isInline", true),
+      noAttachments || createdWithFiles ? Promise.resolve([]) : graphAll(token, "/me/messages/" + draft.id + "/attachments?$select=id,name,isInline", true),
     ]);
     var body = (reads[0] && reads[0].body && reads[0].body.content) || "";
     var existing = reads[1];
@@ -438,15 +496,34 @@ async function replyAllWithAttachments(event) {
     // 2. Keep the full original inventory for verification, including files
     //    already present on the draft and any that fail during copying.
     var attachments = await originalsP;
-    var files = await originalFiles(token, restId, item, attachments, body);
-    var plan = await planCopies(token, draft.id, files, existing);
+    if (!files) { files = await originalFiles(token, restId, item, attachments, body); }
+    // After an accepted attachment-bearing create, a stale collection read
+    // must not enqueue the files again. A service explicitly returning an
+    // empty draft is reconciled on the same ID using the usual copy path.
+    var plan = createdWithFiles ? { pending: [], extraNames: [],
+      expectedNames: files.map(function (f) { return f.name; }) } : await planCopies(token, draft.id, files, existing);
     var toCopy = plan.pending;
 
     // 3. Serialize writes to this message. Attachments and body changes all
     // update the same Exchange item; parallel writes can leave a partial draft.
     // A failed file must not prevent the remaining files or the saved draft
     // from being presented for review. Never replay an ambiguous failed write.
-    notify("info", "Copying " + toCopy.length + " attachment(s) and saving your signature…");
+    notify("info", createdWithFiles ? "Checking the new reply and saving your signature…" :
+      "Copying " + toCopy.length + " attachment(s) and saving your signature…");
+    var failedNames = [];
+    async function copyPendingFiles() {
+      for (var fileIndex = 0; fileIndex < toCopy.length; fileIndex++) {
+        var f = toCopy[fileIndex];
+        notify("info", "Copying attachment " + (fileIndex + 1) + " of " + toCopy.length + ": " + f.name);
+        try {
+          if (!hasBytes(f)) { throw new Error("Attachment content unavailable."); }
+          await copyFileAttachment(token, draft.id, f, f.contentBytes);
+        } catch (copyError) { failedNames.push(f.name); }
+      }
+    }
+    // On the Mac fallback path let the final body update sync a draft whose
+    // visible files are already present, including files from upload sessions.
+    if (mac) { await copyPendingFiles(); }
     var signatureError = null;
     try {
       if (sig || tidied !== body) {
@@ -466,15 +543,7 @@ async function replyAllWithAttachments(event) {
         });
       }
     } catch (signatureWriteError) { signatureError = signatureWriteError; }
-    var failedNames = [];
-    for (var fileIndex = 0; fileIndex < toCopy.length; fileIndex++) {
-      var f = toCopy[fileIndex];
-      notify("info", "Copying attachment " + (fileIndex + 1) + " of " + toCopy.length + ": " + f.name);
-      try {
-        if (!hasBytes(f)) { throw new Error("Attachment content unavailable."); }
-        await copyFileAttachment(token, draft.id, f, f.contentBytes);
-      } catch (copyError) { failedNames.push(f.name); }
-    }
+    if (!mac) { await copyPendingFiles(); }
     var unsupported = attachments.filter(function (a) {
       return a["@odata.type"] !== "#microsoft.graph.fileAttachment" && (!a.isInline || isPdf(a));
     }).map(function (a) { return a.name; });
@@ -493,6 +562,12 @@ async function replyAllWithAttachments(event) {
       verificationFailed = true;
     }
 
+    if (mac && toCopy.length > failedNames.length) {
+      // The server can confirm separately uploaded files before Outlook's
+      // local Drafts folder has processed them. Give that client a sync window.
+      notify("info", "Waiting for Outlook for Mac to pick up the saved attachments…");
+      await delay(8000);
+    }
     notify("info", "Opening your reply draft…");
     var notes = [];
     // Count a failed upload only once if the final read also found it missing.
@@ -513,7 +588,9 @@ async function replyAllWithAttachments(event) {
     else if (!ready.signature) { notes.push("Your signature logo is still syncing; check it before sending."); }
     try {
       await openDraft(draft.id);
-      notify(notes.length ? "warning" : "info", notes.length ? notes.join(" ") : "Reply draft ready. Review it before sending.");
+      var readyNotice = createdWithFiles ? "Reply draft ready with " + files.length + (files.length === 1 ? " file" : " files") + " attached at creation. Review it before sending." :
+        "Reply draft ready. Review it before sending.";
+      notify(notes.length ? "warning" : "info", notes.length ? notes.join(" ") : readyNotice);
     } catch (openErr) {
       notify("warning", "Draft saved. Open Drafts to review it; do not click Reply All again. " +
         (notes.length ? notes.join(" ") : "Outlook couldn't open the saved reply."));
