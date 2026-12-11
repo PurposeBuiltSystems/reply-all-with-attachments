@@ -23,7 +23,7 @@ const context = { setTimeout: (fn, ms) => { if (ms < 10000) { fn(); } return 1; 
     else if (endpoint === "/me/messages/original/attachments") body = { value: [original],
       "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages/original/attachments?next=2" };
     else if (endpoint === "/me/messages/original/attachments?next=2") body = { value: [original] };
-    else if (endpoint === "/me/messages/draft/attachments?$select=name,size") body = { value: [] };
+    else if (endpoint === "/me/messages/draft/attachments?$select=id,name,isInline" && !copied.length) body = { value: [] };
     else if (endpoint === "/me/messages/draft/attachments" && method === "POST") {
       const payload = JSON.parse(opts.body); copied.push(payload); body = { id: "copied" };
     } else if (endpoint === "/me/messages/draft/attachments?$select=id,name,isInline") {

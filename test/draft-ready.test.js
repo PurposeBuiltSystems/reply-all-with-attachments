@@ -27,7 +27,7 @@ function load(options) {
         notFoundLeft--;
         return { ok: false, status: 404, text: async () => "Draft not visible yet" };
       }
-      if (options.verificationError && endpoint.endsWith("/attachments?$select=id,name,isInline")) {
+      if (options.verificationError && inline.length && endpoint.endsWith("/attachments?$select=id,name,isInline")) {
         return { ok: false, status: 400, text: async () => "Read unavailable" };
       }
       let result;
@@ -39,12 +39,11 @@ function load(options) {
       } else if (endpoint === "/me/messages/draft/attachments" && method === "POST") {
         inline.push(JSON.parse(opts.body)); result = { id: "logo" };
       } else if (endpoint === "/me/messages/draft/attachments?$select=id,name,isInline") {
-        if (options.missingFiles) { fileReads++; }
+        if (options.missingFiles && inline.length) { fileReads++; }
         result = { value: inline.map((a,i)=>({id:"inline-"+i,name:a.name,isInline:a.isInline})) };
       } else if (endpoint === "/me/messages/source/attachments") {
         result = { value: options.missingFiles ? [{ "@odata.type": "#microsoft.graph.fileAttachment", name: "report.txt", size: 3, contentBytes: "YWJj" }] : [] };
-      } else if (endpoint === "/me/messages/draft/attachments?$select=name,size") result = { value: [] };
-      else if (endpoint.startsWith("/me/messages/draft/attachments/inline-")) { result=inline[Number(endpoint.split("inline-")[1])]; }
+      } else if (endpoint.startsWith("/me/messages/draft/attachments/inline-")) { result=inline[Number(endpoint.split("inline-")[1])]; }
       else throw new Error("Unexpected request: " + method + " " + endpoint);
       return { ok: true, status: 200, json: async () => result };
     } };
@@ -89,7 +88,7 @@ function load(options) {
     "reuse createReplyAll body instead of a pre-write GET");
   assert.equal(fast.calls.some(c => c === "GET /me/messages/source/attachments"), false,
     "explicitly empty Office attachments skip the source scan");
-  assert.equal(fast.calls.some(c => c.endsWith("/attachments?$select=name,size")), false,
+  assert.equal(fast.calls.slice(0, patchIndex).some(c => c.endsWith("/attachments?$select=id,name,isInline")), false,
     "no source attachments means no duplicate scan");
   assert.ok(fast.calls.some(c => c.endsWith("/attachments?$select=id,name,isInline")),
     "signature verification still runs on the faster path");

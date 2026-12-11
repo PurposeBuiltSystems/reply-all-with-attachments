@@ -63,8 +63,12 @@ local CA so the browser/Outlook trusts `https://localhost:3000`.
 3. Copies the original file attachments, following collection paging and
    using upload sessions for large files. Writes to the same draft run in
    sequence. Distinct source files with identical names and sizes are retained.
-   A failed copy does not stop the remaining files; a persistent warning flags
-   partial results for review before sending.
+   PDFs appear as regular attachments even if the sender marked them inline
+   or linked them in the message body. If Graph omits a PDF or its contents,
+   the add-in tries to read the file from the same message in Outlook.
+   A failed copy leaves the remaining files intact. The add-in checks the draft
+   against the full list of expected files and names unconfirmed attachments
+   in a persistent warning. Cloud links are never downloaded.
 4. Waits for the signature images and copied files to be visible on the draft.
 5. Uses Outlook's asynchronous open API where available and waits for its
    callback before completing the command. A definite open failure is retried

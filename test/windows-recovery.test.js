@@ -32,7 +32,6 @@ function load(options = {}) {
       let body;
       if (endpoint.endsWith("/createReplyAll")) body = { id: "draft", body: { content: "<p>Quoted</p>" } };
       else if (endpoint === "/me/messages/source/attachments") body = { value: files };
-      else if (endpoint.endsWith("/attachments?$select=name,size")) body = { value: [] };
       else if (endpoint.endsWith("/attachments?$select=id,name,isInline")) body = { value: attached };
       else if (endpoint === "/me/messages/draft/attachments" && opts.method === "POST") {
         const file = JSON.parse(opts.body);

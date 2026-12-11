@@ -205,6 +205,133 @@ async function graphAll(token, path, newDraft) {
   return out;
 }
 
+function isPdf(file) {
+  return /\.pdf\s*$/i.test(file.name || "") || /^application\/(?:x-)?pdf(?:\s*;|$)/i.test(file.contentType || "");
+}
+
+function hasBytes(file) {
+  return typeof file.contentBytes === "string" && (file.contentBytes.length > 0 || file.size === 0);
+}
+
+function sameBytes(left, right) {
+  // Office can wrap Base64 at line breaks that Graph omits.
+  return typeof left === "string" && typeof right === "string" &&
+    (left === right || left.replace(/\s/g, "") === right.replace(/\s/g, ""));
+}
+
+// Graph pages can overlap. Names and sizes alone cannot identify a file.
+function distinctAttachments(attachments) {
+  var seen = Object.create(null);
+  var anonymous = [];
+  return attachments.filter(function (a) {
+    if (a.id) {
+      if (seen[a.id]) { return false; }
+      seen[a.id] = true;
+    } else if (hasBytes(a)) {
+      if (anonymous.some(function (b) { return b.name === a.name && sameBytes(b.contentBytes, a.contentBytes); })) { return false; }
+      anonymous.push(a);
+    }
+    return true;
+  });
+}
+
+// Office attachment IDs are local to the selected item. Only a Base64 file
+// result is usable here. A cloud URL is never fetched or attached as bytes.
+async function readOfficeFile(item, id) {
+  var result = await withTimeout(new Promise(function (resolve) {
+    item.getAttachmentContentAsync(id, resolve);
+  }), 10000, "Outlook attachment read timed out.");
+  if (result && result.status === Office.AsyncResultStatus.Succeeded && result.value &&
+      String(result.value.format).toLowerCase() === "base64" && typeof result.value.content === "string") {
+    return result.value.content.replace(/\s/g, "");
+  }
+  throw new Error("Outlook did not return a file.");
+}
+
+// Cross-check the PDFs Outlook shows against the paged Graph results. Only
+// read Office content when a file or its bytes are missing. For repeated
+// names, match known bytes one-for-one before filling any gaps.
+async function recoverPdfs(item, files) {
+  if (!Array.isArray(item.attachments)) { return; }
+  var groups = Object.create(null);
+  distinctAttachments(item.attachments).forEach(function (a) {
+    if (!a.name || !isPdf(a) || (a.attachmentType && String(a.attachmentType).toLowerCase() !== "file")) { return; }
+    var key = a.name.toLowerCase();
+    (groups[key] || (groups[key] = [])).push(a);
+  });
+  var names = Object.keys(groups);
+  for (var n = 0; n < names.length; n++) {
+    var office = groups[names[n]];
+    var matches = files.filter(function (file) { return file.name && file.name.toLowerCase() === names[n]; });
+    while (matches.length < office.length) {
+      var extra = { name: office[matches.length].name, contentType: "application/pdf" };
+      matches.push(extra);
+      files.push(extra);
+    }
+    var missing = matches.filter(function (file) { return !hasBytes(file); });
+    if (!missing.length || typeof item.getAttachmentContentAsync !== "function") { continue; }
+    var known = matches.filter(hasBytes);
+    for (var i = 0; i < office.length && missing.length; i++) {
+      if (!office[i].id) { continue; }
+      try {
+        var bytes = await readOfficeFile(item, office[i].id);
+        var index = known.findIndex(function (file) { return sameBytes(file.contentBytes, bytes); });
+        if (index !== -1) { known.splice(index, 1); }
+        else if (bytes) {
+          var recovered = missing.shift();
+          recovered.contentBytes = bytes;
+          if (!recovered.id) { recovered.name = office[i].name; }
+        }
+      } catch (err) { /* The missing file is flagged by name in the copy loop. */ }
+    }
+  }
+}
+
+async function originalFiles(token, restId, item, attachments, html) {
+  var files = distinctAttachments(attachments).filter(function (a) {
+    if (a["@odata.type"] !== "#microsoft.graph.fileAttachment") { return false; }
+    // A PDF can have an inline disposition or a CID link in the body. It
+    // still needs a regular, visible copy, unlike a quoted signature logo.
+    return isPdf(a) || !(a.isInline || (a.contentId && referencesImage(html, a.contentId)));
+  });
+  for (var i = 0; i < files.length; i++) {
+    var file = files[i];
+    if (hasBytes(file) || !file.id) { continue; }
+    try {
+      var full = await graph(token, "GET", "/me/messages/" + restId + "/attachments/" + encodeURIComponent(file.id));
+      file.contentBytes = full.contentBytes;
+    } catch (err) { /* Try Outlook below and keep processing the other files. */ }
+  }
+  await recoverPdfs(item, files);
+  return files;
+}
+
+// A quoted inline copy is not a visible attachment. Check regular files
+// carried over by createReplyAll by content, including same-name PDFs that
+// arrive in a different order or have different Exchange storage sizes.
+async function planCopies(token, draftId, files, existing) {
+  var pending = files.slice();
+  var extraNames = [];
+  var carried = distinctAttachments(existing).filter(function (a) {
+    return !a.isInline && files.some(function (f) { return f.name === a.name; });
+  });
+  for (var i = 0; i < carried.length; i++) {
+    var a = carried[i];
+    var match = -1;
+    try {
+      var full = a.id ? await readNewDraft(token, "/me/messages/" + draftId + "/attachments/" + encodeURIComponent(a.id)) : a;
+      match = pending.findIndex(function (f) {
+        return f.name === a.name && hasBytes(f) && sameBytes(f.contentBytes, full.contentBytes);
+      });
+    } catch (err) { /* An unconfirmed match must not suppress a source file. */ }
+    if (match !== -1) { pending.splice(match, 1); }
+    else { extraNames.push(a.name); }
+  }
+  // A different file already on the draft cannot satisfy a later upload.
+  return { pending: pending, extraNames: extraNames,
+    expectedNames: carried.concat(pending).map(function (f) { return f.name; }) };
+}
+
 /** Graph requires an upload session for files at or above 3 MB. */
 async function copyFileAttachment(token, draftId, file, base64) {
   var path = "/me/messages/" + draftId + "/attachments";
@@ -288,7 +415,7 @@ async function replyAllWithAttachments(event) {
       // client/service response omits it, preserving the compatibility path.
       draft.body && typeof draft.body.content === "string" ? Promise.resolve(draft) :
         readNewDraft(token, "/me/messages/" + draft.id + "?$select=body"),
-      noAttachments ? Promise.resolve([]) : graphAll(token, "/me/messages/" + draft.id + "/attachments?$select=name,size", true),
+      noAttachments ? Promise.resolve([]) : graphAll(token, "/me/messages/" + draft.id + "/attachments?$select=id,name,isInline", true),
     ]);
     var body = (reads[0] && reads[0].body && reads[0].body.content) || "";
     var existing = reads[1];
@@ -308,37 +435,12 @@ async function replyAllWithAttachments(event) {
       content = prependSignature(tidied, ex.html);
     }
 
-    // 2. The original message's file attachments (skip inline images).
-    //    isInline alone is unreliable — many clients embed signature logos
-    //    without setting it — so also treat any attachment whose contentId is
-    //    referenced as cid: in the quoted body as inline.
+    // 2. Keep the full original inventory for verification, including files
+    //    already present on the draft and any that fail during copying.
     var attachments = await originalsP;
-    var files = attachments.filter(function (a) {
-      if (a["@odata.type"] !== "#microsoft.graph.fileAttachment") { return false; }
-      if (a.isInline) { return false; }
-      if (a.contentId && content.indexOf("cid:" + a.contentId) !== -1) { return false; }
-      return true;
-    });
-
-    // 2b. createReplyAll already carries the inline images the quoted thread
-    //     needs, and some senders attach the same file twice — skip anything
-    //     already on the draft (or already copied) so nothing lands twice.
-    var seen = Object.create(null);
-    var existingCounts = Object.create(null);
-    existing.forEach(function (a) {
-      var key = a.name + "|" + a.size;
-      existingCounts[key] = (existingCounts[key] || 0) + 1;
-    });
-    var toCopy = files.filter(function (f) {
-      // Different files can share both name and size. Only the same source ID
-      // repeated across collection pages is a duplicate.
-      var sourceKey = f.id || f.name + "|" + f.size;
-      if (seen[sourceKey]) { return false; }
-      seen[sourceKey] = true;
-      var key = f.name + "|" + f.size;
-      if (existingCounts[key]) { existingCounts[key]--; return false; }
-      return true;
-    });
+    var files = await originalFiles(token, restId, item, attachments, body);
+    var plan = await planCopies(token, draft.id, files, existing);
+    var toCopy = plan.pending;
 
     // 3. Serialize writes to this message. Attachments and body changes all
     // update the same Exchange item; parallel writes can leave a partial draft.
@@ -365,25 +467,17 @@ async function replyAllWithAttachments(event) {
       }
     } catch (signatureWriteError) { signatureError = signatureWriteError; }
     var failedNames = [];
-    var copiedNames = [];
     for (var fileIndex = 0; fileIndex < toCopy.length; fileIndex++) {
       var f = toCopy[fileIndex];
       notify("info", "Copying attachment " + (fileIndex + 1) + " of " + toCopy.length + ": " + f.name);
       try {
-        var bytes = f.contentBytes;
-        if (typeof bytes !== "string") {
-          // Collection didn't include the bytes — fetch the single attachment.
-          var full = await graph(token, "GET", "/me/messages/" + restId + "/attachments/" + f.id);
-          bytes = full && full.contentBytes;
-        }
-        if (typeof bytes !== "string") { throw new Error("Attachment content unavailable."); }
-        await copyFileAttachment(token, draft.id, f, bytes);
-        copiedNames.push(f.name);
+        if (!hasBytes(f)) { throw new Error("Attachment content unavailable."); }
+        await copyFileAttachment(token, draft.id, f, f.contentBytes);
       } catch (copyError) { failedNames.push(f.name); }
     }
     var unsupported = attachments.filter(function (a) {
-      return a["@odata.type"] !== "#microsoft.graph.fileAttachment" && !a.isInline;
-    }).length;
+      return a["@odata.type"] !== "#microsoft.graph.fileAttachment" && (!a.isInline || isPdf(a));
+    }).map(function (a) { return a.name; });
 
     // 4. Outlook opens its locally synced copy of the draft, which can lag the
     //    writes above. Wait briefly for the server to show them; if it still
@@ -392,7 +486,7 @@ async function replyAllWithAttachments(event) {
     notify("info", "Checking that your reply has synced…");
     var ready;
     var verificationFailed = false;
-    try { ready = await waitForDraft(token, draft.id, signatureError ? [] : images, copiedNames); }
+    try { ready = await waitForDraft(token, draft.id, signatureError ? [] : images, plan.expectedNames); }
     catch (verifyError) {
       // A failed verification read should not prevent opening the saved draft
       // and make the user create another on click two.
@@ -401,12 +495,21 @@ async function replyAllWithAttachments(event) {
 
     notify("info", "Opening your reply draft…");
     var notes = [];
-    if (failedNames.length || unsupported) {
-      notes.push("CHECK ATTACHMENTS: " + (failedNames.length + unsupported) + " could not be confirmed/copied. Review Drafts before sending.");
+    // Count a failed upload only once if the final read also found it missing.
+    var missing = ready ? ready.missing.slice() : [];
+    failedNames.forEach(function (name) {
+      var index = missing.indexOf(name);
+      if (index !== -1) { missing.splice(index, 1); }
+    });
+    var unconfirmed = failedNames.concat(missing, unsupported);
+    if (unconfirmed.length) {
+      notes.push("CHECK ATTACHMENTS: " + unconfirmed.length + " unconfirmed (" + unconfirmed.join(", ").slice(0, 50) + "). " +
+        (missing.length ? "Close the draft and reopen it from Drafts before sending." : "Add missing files before sending."));
+    } else if (plan.extraNames.length) {
+      notes.push("Check for extra copies of " + plan.extraNames.join(", ").slice(0, 65) + " before sending.");
     }
     if (signatureError) { notes.push("Signature could not be saved. Review it before sending."); }
     if (verificationFailed) { notes.push("Draft saved; verification was interrupted. Check attachments and signature before sending."); }
-    else if (!ready.files) { notes.push("Attachments are still syncing: if any are missing, close the draft and reopen it from Drafts before sending."); }
     else if (!ready.signature) { notes.push("Your signature logo is still syncing; check it before sending."); }
     try {
       await openDraft(draft.id);
@@ -460,14 +563,12 @@ function referencesImage(html, cid) {
 
 /**
  * Poll until the server shows the signature logo (referenced and attached)
- * and every copied file. Copies are matched by NAME: Exchange's attachment
+ * and every expected file. Copies are matched by NAME: Exchange's attachment
  * size counts stored properties too, so a copy needn't report the original's
  * size, and matching on it can wait out every retry for a file already there.
  */
-async function waitForDraft(token, draftId, images, copiedNames) {
-  var state = { signature: !images.length, files: !copiedNames.length };
-  var wanted = {};
-  copiedNames.forEach(function (n) { wanted[n] = (wanted[n] || 0) + 1; });
+async function waitForDraft(token, draftId, images, expectedNames) {
+  var state = { signature: !images.length, files: !expectedNames.length, missing: expectedNames };
   for (var attempt = 0; attempt < 5 && !(state.signature && state.files); attempt++) {
     if (attempt > 0) { await delay(300 * attempt); }
     var reads = await Promise.all([
@@ -475,7 +576,7 @@ async function waitForDraft(token, draftId, images, copiedNames) {
       graphAll(token, "/me/messages/" + draftId + "/attachments?$select=id,name,isInline", true),
     ]);
     var html = (reads[0] && reads[0].body && reads[0].body.content) || "";
-    var atts = reads[1];
+    var atts = distinctAttachments(reads[1]);
     // contentId belongs to fileAttachment, not the base attachment collection.
     // Select base fields, then read only inline images that need CID verification.
     if (!state.signature) {
@@ -493,11 +594,14 @@ async function waitForDraft(token, draftId, images, copiedNames) {
         });
       });
     }
-    if (!state.files) {
-      var have = {};
-      atts.forEach(function (a) { if (!a.isInline) { have[a.name] = (have[a.name] || 0) + 1; } });
-      state.files = Object.keys(wanted).every(function (n) { return (have[n] || 0) >= wanted[n]; });
-    }
+    var have = Object.create(null);
+    atts.forEach(function (a) { if (!a.isInline) { have[a.name] = (have[a.name] || 0) + 1; } });
+    state.missing = expectedNames.filter(function (name) {
+      if (!have[name]) { return true; }
+      have[name]--;
+      return false;
+    });
+    state.files = !state.missing.length;
   }
   return state;
 }
