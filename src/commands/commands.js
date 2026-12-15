@@ -209,6 +209,49 @@ function isPdf(file) {
   return /\.pdf\s*$/i.test(file.name || "") || /^application\/(?:x-)?pdf(?:\s*;|$)/i.test(file.contentType || "");
 }
 
+function isMailFile(file) {
+  return /\.(?:eml|msg)\s*$/i.test(file.name || "") ||
+    /^(?:message\/rfc822|application\/vnd\.ms-outlook)(?:\s*;|$)/i.test(file.contentType || "");
+}
+
+// An Outlook item's display name is usually its subject, not a filename.
+function emlName(subject) {
+  var base = String(subject || "").replace(/[\x00-\x1f\x7f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]/g, "_")
+    .trim().replace(/\.(eml|msg)$/i, "").slice(0, 120).replace(/[\ud800-\udbff]$/, "").replace(/[. ]+$/, "");
+  return (base || "Attached message") + ".eml";
+}
+
+// Graph also exports contacts and events through /$value. Check the header
+// block for mail before copying anything. Preserve every byte of the export,
+// including non-UTF-8 bodies and the message's own MIME attachments.
+function encodeMail(bytes) {
+  // Long transport headers can precede From. Find the blank line without
+  // decoding the body, and bound the check for malformed exports.
+  var end = bytes.subarray(0, 1024 * 1024).findIndex(function (b, i) {
+    return b === 10 && (bytes[i + 1] === 10 || (bytes[i + 1] === 13 && bytes[i + 2] === 10));
+  });
+  var headers = end > 0 ? new TextDecoder().decode(bytes.subarray(0, end)) : "";
+  if (!/^[\w-]+:/.test(headers) || /^BEGIN:/i.test(headers) ||
+      !/^(?:from|to|date|subject|message-id|received|return-path|mime-version):/im.test(headers)) {
+    throw new Error("Outlook item did not contain an email.");
+  }
+  // Align each chunk to three bytes so only the final one gets padding.
+  var parts = [];
+  var chunk = 3 * 8192;
+  for (var i = 0; i < bytes.length; i += chunk) {
+    parts.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))));
+  }
+  return parts.join("");
+}
+
+async function readAttachedMail(token, restId, id) {
+  var url = GRAPH + "/me/messages/" + restId + "/attachments/" + encodeURIComponent(id) + "/$value";
+  var response = await fetchRetry(url, { method: "GET", headers: { Authorization: "Bearer " + token } });
+  if (!response.ok) { throw new Error("Attachment read failed (" + response.status + ")."); }
+  var body = await withTimeout(response.arrayBuffer(), 30000, "Outlook message read timed out.");
+  return encodeMail(new Uint8Array(body));
+}
+
 function hasBytes(file) {
   return typeof file.contentBytes === "string" && (file.contentBytes.length > 0 || file.size === 0);
 }
@@ -235,75 +278,115 @@ function distinctAttachments(attachments) {
   });
 }
 
-// Office attachment IDs are local to the selected item. Only a Base64 file
-// result is usable here. A cloud URL is never fetched or attached as bytes.
-async function readOfficeFile(item, id) {
+// Office attachment IDs are local to the selected item. Files come back as
+// Base64, attached mail as EML text. Never follow a cloud URL.
+async function readOfficeFile(item, id, asMail) {
   var result = await withTimeout(new Promise(function (resolve) {
     item.getAttachmentContentAsync(id, resolve);
   }), 10000, "Outlook attachment read timed out.");
   if (result && result.status === Office.AsyncResultStatus.Succeeded && result.value &&
-      String(result.value.format).toLowerCase() === "base64" && typeof result.value.content === "string") {
-    return result.value.content.replace(/\s/g, "");
+      typeof result.value.content === "string") {
+    var format = String(result.value.format).toLowerCase();
+    if (asMail && format === "eml") { return encodeMail(new TextEncoder().encode(result.value.content)); }
+    if (!asMail && format === "base64") { return result.value.content.replace(/\s/g, ""); }
   }
   throw new Error("Outlook did not return a file.");
 }
 
-// Cross-check the PDFs Outlook shows against the paged Graph results. Only
+// Cross-check Outlook's PDFs and attached emails against Graph. Only
 // read Office content when a file or its bytes are missing. For repeated
 // names, match known bytes one-for-one before filling any gaps.
-async function recoverPdfs(item, files) {
+async function recoverOfficeFiles(item, files) {
   if (!Array.isArray(item.attachments)) { return; }
   var groups = Object.create(null);
   distinctAttachments(item.attachments).forEach(function (a) {
-    if (!a.name || !isPdf(a) || (a.attachmentType && String(a.attachmentType).toLowerCase() !== "file")) { return; }
-    var key = a.name.toLowerCase();
-    (groups[key] || (groups[key] = [])).push(a);
+    var type = String(a.attachmentType || "file").toLowerCase();
+    var asMail = type === "item";
+    if (!asMail && (type !== "file" || !a.name || !(isPdf(a) || isMailFile(a)))) { return; }
+    var name = asMail ? emlName(a.name) : a.name;
+    var key = name.toLowerCase();
+    var contentType = a.contentType;
+    if (asMail) { contentType = "message/rfc822"; }
+    else if (isPdf(a)) { contentType = "application/pdf"; }
+    else if (!contentType) { contentType = /\.msg\s*$/i.test(name) ? "application/vnd.ms-outlook" : "message/rfc822"; }
+    (groups[key] || (groups[key] = [])).push({ id: a.id, name: name, asMail: asMail,
+      sourceName: a.name, contentType: contentType });
   });
   var names = Object.keys(groups);
   for (var n = 0; n < names.length; n++) {
     var office = groups[names[n]];
     var matches = files.filter(function (file) { return file.name && file.name.toLowerCase() === names[n]; });
     while (matches.length < office.length) {
-      var extra = { name: office[matches.length].name, contentType: "application/pdf" };
+      var source = office[matches.length];
+      var extra = { name: source.name, contentType: source.contentType, sourceName: source.sourceName, asMail: source.asMail };
       matches.push(extra);
       files.push(extra);
     }
     var missing = matches.filter(function (file) { return !hasBytes(file); });
     if (!missing.length || typeof item.getAttachmentContentAsync !== "function") { continue; }
     var known = matches.filter(hasBytes);
-    for (var i = 0; i < office.length && missing.length; i++) {
+    var candidates = [];
+    for (var i = 0; i < office.length; i++) {
       if (!office[i].id) { continue; }
       try {
-        var bytes = await readOfficeFile(item, office[i].id);
+        var bytes = await readOfficeFile(item, office[i].id, office[i].asMail);
         var index = known.findIndex(function (file) { return sameBytes(file.contentBytes, bytes); });
         if (index !== -1) { known.splice(index, 1); }
-        else if (bytes) {
-          var recovered = missing.shift();
-          recovered.contentBytes = bytes;
-          if (!recovered.id) { recovered.name = office[i].name; }
-        }
-      } catch (err) { /* The missing file is flagged by name in the copy loop. */ }
+        else if (bytes) { candidates.push({ file: office[i], bytes: bytes }); }
+        if (!known.length && candidates.length >= missing.length) { break; }
+      } catch (err) { /* Unreadable files are flagged by name below. */ }
     }
+    // Outlook can serialize the same mail differently (e.g. LF vs CRLF).
+    // When bytes can't identify the missing message, use the complete Office
+    // set for that subject. Never guess from a partial set of exports.
+    if (known.length && candidates.length === missing.length + known.length &&
+        matches.length === office.length && matches.every(function (f) { return f.asMail; }) &&
+        office.every(function (f) { return f.asMail; })) {
+      missing = known.concat(missing);
+      known = [];
+    }
+    candidates.forEach(function (candidate) {
+      if (!missing.length || (candidate.file.asMail && known.length)) { return; }
+      var recovered = missing.shift();
+      recovered.contentBytes = candidate.bytes;
+      if (!recovered.id) { recovered.name = candidate.file.name; }
+    });
   }
 }
 
 async function originalFiles(token, restId, item, attachments, html) {
-  var files = distinctAttachments(attachments).filter(function (a) {
-    if (a["@odata.type"] !== "#microsoft.graph.fileAttachment") { return false; }
-    // A PDF can have an inline disposition or a CID link in the body. It
-    // still needs a regular, visible copy, unlike a quoted signature logo.
-    return isPdf(a) || !(a.isInline || (a.contentId && referencesImage(html, a.contentId)));
+  var files = [], unsupported = [];
+  distinctAttachments(attachments).forEach(function (a) {
+    if (a["@odata.type"] === "#microsoft.graph.itemAttachment") {
+      files.push({ id: a.id, name: emlName(a.name), sourceName: a.name, contentType: "message/rfc822", asMail: true });
+    } else if (a["@odata.type"] === "#microsoft.graph.fileAttachment") {
+      // Keep PDFs and saved emails visible even with an inline disposition
+      // or CID link. Skip quoted signature logos.
+      if (isPdf(a) || isMailFile(a) || !(a.isInline || (a.contentId && referencesImage(html, a.contentId)))) {
+        files.push(a);
+      }
+    } else if (!a.isInline || isPdf(a) || isMailFile(a)) { unsupported.push(a.name); }
   });
   for (var i = 0; i < files.length; i++) {
     var file = files[i];
     if (hasBytes(file) || !file.id) { continue; }
     try {
-      var full = await graph(token, "GET", "/me/messages/" + restId + "/attachments/" + encodeURIComponent(file.id));
-      file.contentBytes = full.contentBytes;
+      if (file.asMail) { file.contentBytes = await readAttachedMail(token, restId, file.id); }
+      else {
+        var full = await graph(token, "GET", "/me/messages/" + restId + "/attachments/" + encodeURIComponent(file.id));
+        file.contentBytes = full.contentBytes;
+      }
     } catch (err) { /* Try Outlook below and keep processing the other files. */ }
   }
-  await recoverPdfs(item, files);
-  return files;
+  await recoverOfficeFiles(item, files);
+  // One unreadable item must not prevent the rest from appearing when the
+  // Mac compose window opens. Report it once, outside the upload plan.
+  var available = files.filter(function (file) {
+    if (hasBytes(file)) { return true; }
+    unsupported.push(file.sourceName || file.name);
+    return false;
+  });
+  return { files: available, unsupported: unsupported };
 }
 
 function isMacOutlook() {
@@ -420,33 +503,32 @@ async function replyAllWithAttachments(event) {
 
     // Each Graph round trip costs a few hundred ms, and they used to run one
     // after another. Anything that doesn't depend on the draft starts now.
-    // An explicitly empty Office collection needs no Graph attachment scan.
-    // Missing metadata keeps the original Graph fallback.
-    var noAttachments = Array.isArray(item.attachments) && item.attachments.length === 0;
-    var originalsP = noAttachments ? Promise.resolve([]) : graphAll(token, "/me/messages/" + restId + "/attachments");
+    // An empty Office list can miss the entire set when the only attachment
+    // is an Outlook item. Check the server before treating the message as empty.
+    var originalsP = graphAll(token, "/me/messages/" + restId + "/attachments");
     originalsP.catch(function () {}); // awaited below; don't report it twice
 
     // Mac can cache the first version of a new reply until its compose
     // window is closed. Put ordinary files on that first version when possible.
-    var files;
+    var inventory;
     var creationBody = null;
     var mac = isMacOutlook();
-    if (mac && !noAttachments) {
+    if (mac) {
       notify("info", "Preparing the attachments for the new reply…");
       var source = await originalsP;
       var sourceHtml = "";
       // To identify quoted logos with missing inline flags, use the original
       // body before createReplyAll. PDFs remain visible even when CID-linked.
       var needsBody = source.some(function (a) {
-        return a["@odata.type"] === "#microsoft.graph.fileAttachment" && a.contentId && !a.isInline && !isPdf(a);
+        return a["@odata.type"] === "#microsoft.graph.fileAttachment" && a.contentId && !a.isInline && !isPdf(a) && !isMailFile(a);
       });
       if (needsBody) {
         try { sourceHtml = (await graph(token, "GET", "/me/messages/" + restId + "?$select=body")).body.content; }
         catch (readError) { sourceHtml = null; } // Use the existing quoted-body path below.
       }
       if (typeof sourceHtml === "string") {
-        files = await originalFiles(token, restId, item, source, sourceHtml);
-        creationBody = replyCreationBody(files);
+        inventory = await originalFiles(token, restId, item, source, sourceHtml);
+        creationBody = replyCreationBody(inventory.files);
       }
     }
 
@@ -466,6 +548,7 @@ async function replyAllWithAttachments(event) {
     if (!draft || !draft.id) { throw new Error("Microsoft did not return the draft ID."); }
     notify("info", "Reading the original attachments…");
     var createdWithFiles = creationBody && draft.hasAttachments !== false;
+    var noAttachments = Array.isArray(item.attachments) && item.attachments.length === 0 && !(await originalsP).length;
 
     // Its body and the inline images createReplyAll already carried over.
     var reads = await Promise.all([
@@ -495,8 +578,8 @@ async function replyAllWithAttachments(event) {
 
     // 2. Keep the full original inventory for verification, including files
     //    already present on the draft and any that fail during copying.
-    var attachments = await originalsP;
-    if (!files) { files = await originalFiles(token, restId, item, attachments, body); }
+    if (!inventory) { inventory = await originalFiles(token, restId, item, await originalsP, body); }
+    var files = inventory.files;
     // After an accepted attachment-bearing create, a stale collection read
     // must not enqueue the files again. A service explicitly returning an
     // empty draft is reconciled on the same ID using the usual copy path.
@@ -544,9 +627,6 @@ async function replyAllWithAttachments(event) {
       }
     } catch (signatureWriteError) { signatureError = signatureWriteError; }
     if (!mac) { await copyPendingFiles(); }
-    var unsupported = attachments.filter(function (a) {
-      return a["@odata.type"] !== "#microsoft.graph.fileAttachment" && (!a.isInline || isPdf(a));
-    }).map(function (a) { return a.name; });
 
     // 4. Outlook opens its locally synced copy of the draft, which can lag the
     //    writes above. Wait briefly for the server to show them; if it still
@@ -576,7 +656,7 @@ async function replyAllWithAttachments(event) {
       var index = missing.indexOf(name);
       if (index !== -1) { missing.splice(index, 1); }
     });
-    var unconfirmed = failedNames.concat(missing, unsupported);
+    var unconfirmed = failedNames.concat(missing, inventory.unsupported);
     if (unconfirmed.length) {
       notes.push("CHECK ATTACHMENTS: " + unconfirmed.length + " unconfirmed (" + unconfirmed.join(", ").slice(0, 50) + "). " +
         (missing.length ? "Close the draft and reopen it from Drafts before sending." : "Add missing files before sending."));

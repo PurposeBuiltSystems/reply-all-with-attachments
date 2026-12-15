@@ -17,13 +17,17 @@ function pdf(n, overrides = {}) {
 }
 
 async function reply(files, { existing = [], nextPage = [], hideUpload = false, officeFiles, officeRead,
-  graphDetails = [], rejectUpload } = {}) {
+  graphDetails = [], rawMail = new Map(), rejectUpload } = {}) {
   const writes = [], notices = [], opens = [], draft = existing.slice(), officeReads = [], chunks = [];
+  function saveCopy(file) {
+    if (hideUpload !== true && hideUpload !== file.name) { draft.push(file); }
+  }
   let session;
   let completed = 0, creations = 0;
   const content = '<img src="cid:logo"><a href="cid:document">Document</a>';
   const context = {
     atob: text => Buffer.from(text, "base64").toString("binary"),
+    btoa: text => Buffer.from(text, "binary").toString("base64"), TextDecoder,
     setTimeout(fn, ms) { if (ms < 10000) { fn(); } return 1; }, clearTimeout() {},
     Office: { onReady() {}, actions: { associate() {} }, AsyncResultStatus: { Succeeded: "succeeded" },
       MailboxEnums: { RestVersion: { v2_0: "v2" }, ItemNotificationMessageType: { ErrorMessage: "error", InformationalMessage: "info" } },
@@ -49,20 +53,24 @@ async function reply(files, { existing = [], nextPage = [], hideUpload = false, 
         if (bytes.length < session.size) { return { ok: true, status: 200 }; }
         const file = { ...session, contentBytes: bytes.toString("base64") };
         writes.push(file);
-        draft.push({ ...file, id: "large-copy", isInline: false });
+        saveCopy({ ...file, id: "large-copy", isInline: false });
         return { ok: true, status: 201 };
       } else if (endpoint === "draft/attachments" && opts.method === "POST") {
         const file = JSON.parse(opts.body);
         writes.push(file);
         if (file.name === rejectUpload) { return { ok: false, status: 400, text: async () => "Rejected" }; }
         body = { id: "copy-" + writes.length, isInline: false, ...file };
-        if (!hideUpload) { draft.push(body); }
+        saveCopy(body);
       } else if (opts.method === "GET" && endpoint === "draft") {
         body = { body: { content } };
       } else if (opts.method === "GET" && /^(source|draft)\/attachments(\/|$)/.test(endpoint)) {
-        const [message, , id] = endpoint.split("/");
+        const [message, , id, part] = endpoint.split("/");
         const rows = message === "draft" ? draft : searchParams.has("page") ? nextPage : files;
-        if (id) {
+        if (message === "source" && part === "$value") {
+          const bytes = rawMail.get(decodeURIComponent(id));
+          assert.ok(bytes, "unknown raw attachment " + id);
+          return { ok: true, status: 200, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) };
+        } else if (id) {
           body = (message === "source" ? graphDetails.concat(rows) : rows).find(row => row.id === decodeURIComponent(id));
           assert.ok(body, "unknown attachment " + id);
         } else {
@@ -84,7 +92,7 @@ async function reply(files, { existing = [], nextPage = [], hideUpload = false, 
   assert.equal(creations, 1);
   assert.deepEqual(opens, ["draft"]);
   assert.equal(completed, 1);
-  return { writes, notice: notices.at(-1), officeReads };
+  return { writes, notice: notices.at(-1), officeReads, chunkCount: chunks.length };
 }
 
 function checkCopies(result, expected) {
@@ -210,6 +218,32 @@ test("copies a small PDF and a large multi-chunk PDF without any fallback reads"
   assert.deepEqual(result.officeReads, []);
   checkCopies(result, files);
 });
+
+for (const hideMail of [false, true]) {
+  test(hideMail ? "names the attached email when a completed upload is missing from the draft" :
+    "verifies a small PDF and a large attached email copied in chunks", async () => {
+    const small = pdf(1);
+    const mail = { "@odata.type": "#microsoft.graph.itemAttachment", id: "mail/1+=", name: "Site report", isInline: false };
+    const name = mail.name + ".eml";
+    const mime = Buffer.from([
+      "From: engineer@example.test", "Subject: Site report", "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="report"', "", "--report",
+      "Content-Type: text/plain; charset=iso-8859-1", "Content-Transfer-Encoding: 8bit", "", "Café",
+      "--report", "Content-Type: application/octet-stream", 'Content-Disposition: attachment; filename="survey.bin"',
+      "Content-Transfer-Encoding: base64", "", ("AQID".repeat(19) + "\r\n").repeat(45000) + "--report--", ""
+    ].join("\r\n"), "latin1");
+    const result = await reply([small, mail], { rawMail: new Map([[mail.id, mime]]), hideUpload: hideMail && name });
+    assert.deepEqual(result.writes.map(f => f.name), [small.name, name]);
+    assert.equal(result.writes[0].contentBytes, small.contentBytes);
+    assert.ok(result.chunkCount > 1, "large email used multiple upload chunks");
+    assert.equal(result.writes[1].contentType, "message/rfc822");
+    assert.ok(Buffer.from(result.writes[1].contentBytes, "base64").equals(mime), "complete MIME bytes, including the nested file");
+    assert.equal(result.notice.persistent, hideMail, result.notice.message);
+    if (hideMail) {
+      assert.match(result.notice.message, /1 unconfirmed \(Site report\.eml\)/);
+    }
+  });
+}
 
 test("a PDF cloud link is flagged without fetching or uploading its URL", async () => {
   const link = { "@odata.type": "#microsoft.graph.referenceAttachment", id: "link", name: "shared.pdf" };

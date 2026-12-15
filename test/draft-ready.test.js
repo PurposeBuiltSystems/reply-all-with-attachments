@@ -86,8 +86,8 @@ function load(options) {
   assert.ok(patchIndex > 0);
   assert.equal(fast.calls.slice(0, patchIndex).some(c => c.includes("?$select=body")), false,
     "reuse createReplyAll body instead of a pre-write GET");
-  assert.equal(fast.calls.some(c => c === "GET /me/messages/source/attachments"), false,
-    "explicitly empty Office attachments skip the source scan");
+  assert.equal(fast.calls.filter(c => c === "GET /me/messages/source/attachments").length, 1,
+    "check for attached mail once before trusting an empty Office list");
   assert.equal(fast.calls.slice(0, patchIndex).some(c => c.endsWith("/attachments?$select=id,name,isInline")), false,
     "no source attachments means no duplicate scan");
   assert.ok(fast.calls.some(c => c.endsWith("/attachments?$select=id,name,isInline")),
