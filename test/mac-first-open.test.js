@@ -37,7 +37,7 @@ async function runReply(files, options = {}) {
   const platform = options.platform || "Mac";
   const creates = [], drafts = [], opens = [], uploads = [], notices = [], unexpected = [];
   let completionCount = 0, draftListReads = 0;
-  const originalBody = "<html><body><p>Quoted message</p></body></html>";
+  const originalBody = options.body || "<html><body><p>Quoted message</p></body></html>";
   const signature = '<b>Test signature</b><img src="data:image/png;base64,YWJj">';
   function addAttachment(draft, file) {
     const row = { ...file, id: "attachment-" + (draft.files.length + 1) };
@@ -149,6 +149,48 @@ async function runReply(files, options = {}) {
 }
 
 const ordinary = [pdf("proposal", "proposal.pdf"), pdf("sample", "sample.pdf")];
+
+const screenshot = { "@odata.type": graphFile, id: "photo", name: "image001.PNG", contentType: "image/png",
+  contentBytes: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==" };
+
+test("Mac keeps a listed PNG separate from a same-name quoted logo and the new signature on first open", async () => {
+  const picture = { ...screenshot, isInline: true, contentId: "download@example.test", contentType: "application/octet-stream" };
+  const logo = { ...screenshot, id: "logo", contentId: "brand@example.test", isInline: false, contentBytes: "YWJj" };
+  const result = await runReply([logo, picture, ordinary[0]], {
+    signature: true, staleReads: 1,
+    body: '<img src="cid:brand%40example.test"><a href="cid:download%40example.test">Download</a>',
+    officeAttachments: [
+      { id: "office-logo", attachmentType: "file", name: logo.name, isInline: true },
+      { id: "office-photo", attachmentType: "file", name: picture.name, isInline: false }
+    ]
+  });
+  assert.equal(result.opens.length, 1);
+  assert.deepEqual(visibleFiles(result.opens[0].files), visibleFiles([screenshot, ordinary[0]]));
+  assert.equal(result.drafts[0].files.filter(f => f.isInline).length, 1);
+  assert.match(result.drafts[0].content, /cid:brand%40example.test/);
+  assert.equal(result.notices.at(-1).persistent, false, result.notices.at(-1).message);
+});
+
+test("Mac uses the attachment list when Graph flags a visible PNG as inline and no Office bytes are available", async () => {
+  const image = { ...screenshot, contentId: "screen", isInline: true };
+  const result = await runReply([image], { officeAttachments: [
+    { id: "ews-local", name: image.name, attachmentType: "file", isInline: false }
+  ] });
+  assert.deepEqual(visibleFiles(result.opens[0].files), visibleFiles([screenshot]));
+  assert.equal(result.notices.at(-1).persistent, false, result.notices.at(-1).message);
+});
+
+test("Mac puts a PNG listed only by Office on the first draft alongside the attached email", async () => {
+  const raw = mimeBytes("Attached");
+  const image = { id: "local", name: "drawing", contentType: "image/png", isInline: false, attachmentType: "file" };
+  const result = await runReply([attachedMessage("mail")], {
+    officeAttachments: [image], officeContent: { local: { format: "Base64", content: screenshot.contentBytes } },
+    mime: { mail: raw }
+  });
+  assert.deepEqual(visibleFiles(result.opens[0].files),
+    [["Quote.eml", raw.toString("base64")], ["drawing", screenshot.contentBytes]]);
+  assert.equal(result.notices.at(-1).persistent, false, result.notices.at(-1).message);
+});
 
 test("Mac displays both PDFs on the first open and preserves the signature and quote", async () => {
   const result = await runReply(ordinary, { signature: true, staleReads: 1 });

@@ -209,6 +209,41 @@ function isPdf(file) {
   return /\.pdf\s*$/i.test(file.name || "") || /^application\/(?:x-)?pdf(?:\s*;|$)/i.test(file.contentType || "");
 }
 
+function isPng(file) {
+  return /\.png\s*$/i.test(file.name || "") || /^image\/(?:x-)?png(?:\s*;|$)/i.test(file.contentType || "");
+}
+
+// Outlook's attachment list can disagree with Graph's inline flag. IDs can
+// differ between APIs, and a screenshot and a logo can both be image001.png.
+function visiblePng(file, html, source, officePngs) {
+  var cid = (file.contentId || "").replace(/^<|>$/g, "");
+  function sameName(a) {
+    return file.name && a.name && a.name.toLowerCase() === file.name.toLowerCase();
+  }
+  var match = officePngs.find(function (a) { return file.id && a.id === file.id; });
+  if (!match && cid) {
+    var byCid = officePngs.filter(function (a) { return a.contentId === cid; });
+    if (byCid.length === 1) { match = byCid[0]; }
+  }
+  if (!match) {
+    var named = officePngs.filter(sameName);
+    if (named.length === 1 && source.filter(sameName).length === 1 &&
+        !(cid && named[0].contentId && named[0].contentId !== cid)) {
+      match = named[0];
+    }
+  }
+  if (match && typeof match.isInline === "boolean") { return !match.isInline; }
+
+  // A CID used as a download link does not display the image in the quote.
+  if (cid && html) {
+    var images = html.match(/(?:\b(?:src|background)\s*=\s*|url\(\s*)["']?cid:[^"'\s<>)]*/gi) || [];
+    if (referencesImage(images.join(" "), cid)) { return false; }
+    if (referencesImage(html, cid)) { return true; }
+  }
+  // A bare inline flag without a way to reference the PNG can hide a file.
+  return !file.isInline || (!cid && !file.contentLocation);
+}
+
 function isMailFile(file) {
   return /\.(?:eml|msg)\s*$/i.test(file.name || "") ||
     /^(?:message\/rfc822|application\/vnd\.ms-outlook)(?:\s*;|$)/i.test(file.contentType || "");
@@ -293,22 +328,26 @@ async function readOfficeFile(item, id, asMail) {
   throw new Error("Outlook did not return a file.");
 }
 
-// Cross-check Outlook's PDFs and attached emails against Graph. Only
+// Cross-check Outlook's PDFs, PNGs and attached emails against Graph. Only
 // read Office content when a file or its bytes are missing. For repeated
 // names, match known bytes one-for-one before filling any gaps.
-async function recoverOfficeFiles(item, files) {
-  if (!Array.isArray(item.attachments)) { return; }
+async function recoverOfficeFiles(item, officeFiles, files, embeddedPngs) {
   var groups = Object.create(null);
-  distinctAttachments(item.attachments).forEach(function (a) {
+  officeFiles.forEach(function (a) {
     var type = String(a.attachmentType || "file").toLowerCase();
     var asMail = type === "item";
-    if (!asMail && (type !== "file" || !a.name || !(isPdf(a) || isMailFile(a)))) { return; }
+    if (!asMail && (type !== "file" || !a.name || !(isPdf(a) || isMailFile(a) || isPng(a)))) { return; }
     var name = asMail ? emlName(a.name) : a.name;
     var key = name.toLowerCase();
     var contentType = a.contentType;
     if (asMail) { contentType = "message/rfc822"; }
     else if (isPdf(a)) { contentType = "application/pdf"; }
-    else if (!contentType) { contentType = /\.msg\s*$/i.test(name) ? "application/vnd.ms-outlook" : "message/rfc822"; }
+    else if (isPng(a)) {
+      // Older clients can omit the inline flag. Don't recover a logo that
+      // was already identified in the body as a second, visible file.
+      if (a.isInline || (a.isInline !== false && embeddedPngs.has(key))) { return; }
+      contentType = "image/png";
+    } else if (!contentType) { contentType = /\.msg\s*$/i.test(name) ? "application/vnd.ms-outlook" : "message/rfc822"; }
     (groups[key] || (groups[key] = [])).push({ id: a.id, name: name, asMail: asMail,
       sourceName: a.name, contentType: contentType });
   });
@@ -356,13 +395,22 @@ async function recoverOfficeFiles(item, files) {
 
 async function originalFiles(token, restId, item, attachments, html) {
   var files = [], unsupported = [];
-  distinctAttachments(attachments).forEach(function (a) {
+  var source = distinctAttachments(attachments);
+  var office = Array.isArray(item.attachments) ? distinctAttachments(item.attachments) : [];
+  var officePngs = office.filter(function (a) {
+    return String(a.attachmentType || "file").toLowerCase() === "file" && isPng(a);
+  });
+  var embeddedPngs = new Set();
+  source.forEach(function (a) {
     if (a["@odata.type"] === "#microsoft.graph.itemAttachment") {
       files.push({ id: a.id, name: emlName(a.name), sourceName: a.name, contentType: "message/rfc822", asMail: true });
     } else if (a["@odata.type"] === "#microsoft.graph.fileAttachment") {
-      // Keep PDFs and saved emails visible even with an inline disposition
-      // or CID link. Skip quoted signature logos.
-      if (isPdf(a) || isMailFile(a) || !(a.isInline || (a.contentId && referencesImage(html, a.contentId)))) {
+      if (isPdf(a) || isMailFile(a)) { files.push(a); }
+      else if (isPng(a)) {
+        if (visiblePng(a, html, source, officePngs)) {
+          files.push(Object.assign({}, a, { contentType: "image/png" }));
+        } else if (a.name) { embeddedPngs.add(a.name.toLowerCase()); }
+      } else if (!(a.isInline || (a.contentId && referencesImage(html, a.contentId)))) {
         files.push(a);
       }
     } else if (!a.isInline || isPdf(a) || isMailFile(a)) { unsupported.push(a.name); }
@@ -378,7 +426,7 @@ async function originalFiles(token, restId, item, attachments, html) {
       }
     } catch (err) { /* Try Outlook below and keep processing the other files. */ }
   }
-  await recoverOfficeFiles(item, files);
+  await recoverOfficeFiles(item, office, files, embeddedPngs);
   // One unreadable item must not prevent the rest from appearing when the
   // Mac compose window opens. Report it once, outside the upload plan.
   var available = files.filter(function (file) {
@@ -517,10 +565,10 @@ async function replyAllWithAttachments(event) {
       notify("info", "Preparing the attachments for the new reply…");
       var source = await originalsP;
       var sourceHtml = "";
-      // To identify quoted logos with missing inline flags, use the original
-      // body before createReplyAll. PDFs remain visible even when CID-linked.
+      // Check PNG download links as well as quoted logos before creation.
       var needsBody = source.some(function (a) {
-        return a["@odata.type"] === "#microsoft.graph.fileAttachment" && a.contentId && !a.isInline && !isPdf(a) && !isMailFile(a);
+        return a["@odata.type"] === "#microsoft.graph.fileAttachment" && a.contentId &&
+          (!a.isInline || isPng(a)) && !isPdf(a) && !isMailFile(a);
       });
       if (needsBody) {
         try { sourceHtml = (await graph(token, "GET", "/me/messages/" + restId + "?$select=body")).body.content; }

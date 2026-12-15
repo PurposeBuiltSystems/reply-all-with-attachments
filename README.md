@@ -66,6 +66,9 @@ local CA so the browser/Outlook trusts `https://localhost:3000`.
    PDFs appear as regular attachments even if the sender marked them inline
    or linked them in the message body. If Graph omits a PDF or its contents,
    the add-in tries to read the file from the same message in Outlook.
+   The add-in checks PNGs against Outlook's attachment list and recovers
+   missing files from that message. It keeps linked downloads visible and
+   leaves embedded signature images in the quoted body.
    Attached Outlook messages are exported as visible `.eml` files with their
    own attachments inside. The add-in tries Outlook's EML export if Graph
    cannot read the message. Existing `.msg` and `.eml` files keep their original

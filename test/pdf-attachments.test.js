@@ -16,6 +16,18 @@ function pdf(n, overrides = {}) {
   };
 }
 
+function png(n, overrides = {}) {
+  // Two one-pixel PNGs of equal size with different pixel values.
+  const contentBytes = [
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgBAAAAwACS/Xd6gAAAABJRU5ErkJggg=="
+  ][n - 1];
+  return {
+    "@odata.type": "#microsoft.graph.fileAttachment", id: "png-" + n, name: "photo" + n + ".png",
+    contentType: "image/png", size: Buffer.from(contentBytes, "base64").length, contentBytes, isInline: false, ...overrides
+  };
+}
+
 async function reply(files, { existing = [], nextPage = [], hideUpload = false, officeFiles, officeRead,
   graphDetails = [], rawMail = new Map(), rejectUpload } = {}) {
   const writes = [], notices = [], opens = [], draft = existing.slice(), officeReads = [], chunks = [];
@@ -143,6 +155,78 @@ function officeFile(file) {
 function success(file) {
   return { status: "succeeded", value: { format: "base64", content: file.contentBytes } };
 }
+
+for (const [scenario, flags] of [
+  ["marked inline without a content ID", { isInline: true }],
+  ["linked from the message by a CID hyperlink", { contentId: "document", isInline: true }]
+]) {
+  test("copies a PNG " + scenario + " as a visible attachment", async () => {
+    const image = png(1, flags);
+    checkCopies(await reply([image]), [image]);
+  });
+}
+
+test("Office's inline PNG logo stays in the quoted body while the ordinary image is copied", async () => {
+  const image = png(1), logo = png(2, { name: "logo.png", contentId: "logo", isInline: true });
+  const result = await reply([image, logo], { existing: [{ ...logo, id: "quoted-logo" }],
+    officeFiles: [officeFile(image), { ...officeFile(logo), isInline: true }], officeRead: () => success(logo) });
+  assert.deepEqual(result.officeReads, []);
+  checkCopies(result, [image]);
+});
+
+test("Outlook's file list distinguishes a visible PNG with a preview from a logo with missing Graph flags", async () => {
+  const preview = png(1, { contentId: "logo", isInline: true });
+  const logo = png(2, { name: "footer.png", isInline: false });
+  const result = await reply([preview, logo], { officeFiles: [
+    { ...officeFile(preview), isInline: false }, { ...officeFile(logo), isInline: true }
+  ] });
+  checkCopies(result, [preview]);
+});
+
+test("an inline draft copy cannot satisfy a missing visible PNG", async () => {
+  const image = png(1);
+  const result = await reply([image], { existing: [{ ...image, id: "inline", isInline: true }], hideUpload: true });
+  assert.equal(result.writes.length, 1);
+  assert.equal(result.notice.persistent, true);
+  assert.match(result.notice.message, /1 unconfirmed \(photo1\.png\)/);
+});
+
+test("a PNG cloud link is flagged without fetching the link or copying a placeholder", async () => {
+  const link = { "@odata.type": "#microsoft.graph.referenceAttachment", id: "link", name: "shared.png" };
+  const result = await reply([link], { officeFiles: [{ ...officeFile(link), attachmentType: "cloud" }],
+    officeRead: () => ({ status: "succeeded", value: { format: "url", content: "https://example.test/shared.png" } }) });
+  assert.deepEqual(result.writes, []);
+  assert.deepEqual(result.officeReads, []);
+  assert.equal(result.notice.persistent, true);
+  assert.match(result.notice.message, /1 unconfirmed \(shared\.png\)/);
+});
+
+test("reads a PNG missing from Graph from Outlook and attaches it with its image MIME type", async () => {
+  const image = png(1);
+  const result = await reply([], { officeFiles: [{ ...officeFile(image), isInline: false }],
+    officeRead: () => success(image) });
+  checkCopies(result, [image]);
+  assert.deepEqual(result.officeReads, ["office-png-1"]);
+  assert.equal(result.writes[0].contentType, "image/png");
+});
+
+test("recovers missing bytes for a same-name PNG without duplicating the known image", async () => {
+  const first = png(1), second = png(2, { name: first.name });
+  const result = await reply([first, { ...second, contentBytes: null }], {
+    officeFiles: [officeFile(first), officeFile(second)],
+    officeRead: id => success(id === "office-png-1" ? first : second)
+  });
+  checkCopies(result, [first, second]);
+});
+
+test("warns by name when Outlook cannot supply an Office-only PNG", async () => {
+  const image = png(1), present = pdf(1);
+  const result = await reply([present], { officeFiles: [officeFile(present), officeFile(image)],
+    officeRead: () => ({ status: "failed" }) });
+  assert.deepEqual(result.writes.map(f => f.name), [present.name]);
+  assert.equal(result.notice.persistent, true);
+  assert.match(result.notice.message, /photo1\.png/);
+});
 
 test("reads a second PDF missing from Graph directly from the selected Outlook message", async () => {
   const files = [pdf(1), pdf(2)];
